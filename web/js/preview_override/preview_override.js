@@ -571,26 +571,32 @@ app.registerExtension({
             // Baked WebP durations are dropped; rate comes live from preview_fps.
             async function decodeAnimatedBlob(blob) {
                 if (typeof ImageDecoder === "undefined") return null;
+                let decoder;
+                const frames = [];
                 try {
-                    const decoder = new ImageDecoder({ data: blob.stream(), type: blob.type });
+                    decoder = new ImageDecoder({ data: blob.stream(), type: blob.type });
                     await decoder.completed;
                     const track = decoder.tracks.selectedTrack;
-                    if (!track || track.frameCount <= 1) { decoder.close?.(); return null; }
-                    const frames = [];
+                    if (!track || track.frameCount <= 1) return null;
                     for (let i = 0; i < track.frameCount; i++) {
                         const r = await decoder.decode({ frameIndex: i });
                         frames.push(r.image);
                     }
-                    decoder.close?.();
                     return { frames };
                 } catch {
+                    closeFrames(frames);
                     return null;
+                } finally {
+                    decoder?.close();
                 }
+            }
+            function closeFrames(frames) {
+                for (const frame of frames) frame.close();
             }
             function closeStepVideo(stepIdx) {
                 const v = stepVideoFrames[stepIdx];
                 if (!v) return;
-                for (const f of v.frames) { try { f.close(); } catch {} }
+                closeFrames(v.frames);
                 stepVideoFrames[stepIdx] = null;
             }
             function activeStepIdx() {
@@ -658,8 +664,15 @@ app.registerExtension({
                 scrubBar.classList.toggle("kj-pov-paused", isPaused);
             }
             let scrubRafId = null;
+            function stopScrubFrame() {
+                if (scrubRafId != null) cancelAnimationFrame(scrubRafId);
+                scrubRafId = null;
+            }
+            function requestScrubFrame() {
+                if (scrubRafId == null) scrubRafId = requestAnimationFrame(tickScrub);
+            }
             function tickScrub() {
-                scrubRafId = requestAnimationFrame(tickScrub);
+                scrubRafId = null;
                 const dur = clipDurationMs();
                 if (dur > 0) {
                     if (scrubBar.style.display === "none") scrubBar.style.display = "block";
@@ -678,8 +691,8 @@ app.registerExtension({
                     }
                 }
                 if (specShown) drawSpec(false);
+                if (dur > 0) requestScrubFrame();
             }
-            scrubRafId = requestAnimationFrame(tickScrub);
             scrubBar.addEventListener("mousedown", (ev) => {
                 if (ev.button !== 0) return;
                 ev.stopPropagation();
@@ -720,6 +733,7 @@ app.registerExtension({
                 return true;
             }
             function startVideoLoop() {
+                requestScrubFrame();
                 if (videoRafId != null) return;
                 const tick = () => {
                     videoRafId = requestAnimationFrame(tick);
@@ -768,6 +782,7 @@ app.registerExtension({
                             videoCanvas.style.opacity = "0";
                             // Re-pause if user paused before this step swap.
                             if (isPaused) visibleVideo.pause();
+                            requestScrubFrame();
                         }
                     }));
                 };
@@ -823,6 +838,10 @@ app.registerExtension({
                 liveBlobUrl = url;
                 if (blob.type === "image/webp") {
                     decodeAnimatedBlob(blob).then(v => {
+                        if (stepBlobUrls[stepIdx] !== url) {
+                            if (v) closeFrames(v.frames);
+                            return;
+                        }
                         if (!v) {
                             // Single-frame webp — show via the img path.
                             if (hoverStep == null && lockedStep == null && liveBlobUrl === url) {
@@ -860,6 +879,8 @@ app.registerExtension({
                 bakedFps = null;
                 isPaused = false;
                 scrubBar.classList.remove("kj-pov-paused");
+                scrubBar.style.display = "none";
+                stopScrubFrame();
             }
 
             function updateSdHeader() {
@@ -911,6 +932,7 @@ app.registerExtension({
                     hideMp4();
                     showLiveFrame(liveBlobUrl);
                 }
+                requestScrubFrame();
             }
 
             sdRow.canvas.addEventListener("mousemove", (ev) => {
@@ -1032,6 +1054,7 @@ app.registerExtension({
                     lastH = data.h;
                     // data.step is 1-based; set BEFORE renderTime so stepTimeForDisplay sees it.
                     lastCurrentStep = data.step;
+                    if (clipDurationMs() > 0) requestScrubFrame();
                     renderTime();
 
                     drawSigmaDeltaGraph(sdRow.canvas, cachedSigmas, history.delta, lastCurrentStep, totalSteps, hoverStep, cachedDbCurve);
@@ -1046,8 +1069,6 @@ app.registerExtension({
             chainCallback(node, "onRemoved", function () {
                 node._kjPreviewHandler = null;
                 resetFrames();
-                stopVideoLoop();
-                if (scrubRafId != null) cancelAnimationFrame(scrubRafId);
             });
         });
     },
