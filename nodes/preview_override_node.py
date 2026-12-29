@@ -372,19 +372,25 @@ def _frames_to_arrays(frames, max_res, budget_bytes=256 << 20):
     h, w = frames.shape[-2:]
     tw, th = _contain_size(w, h, max_res)
     resize = (tw, th) != (w, h)
-    chunk = max(1, budget_bytes // (3 * h * w * 4))
+    chunk = max(1, min(4, budget_bytes // (3 * h * w * 4)))
     out = []
+    # Scratch belongs to this conversion only. Encoder arrays can outlive it.
+    scratch = None
     for i in range(0, frames.shape[0], chunk):
         x = frames[i:i + chunk]
         if x.dtype != torch.uint8 or resize:
             # copy: the batch may be an inference tensor from the sampler thread, in-place would raise
-            x = x.to(torch.float32, copy=True)
+            if scratch is None:
+                scratch = torch.empty_like(x, dtype=torch.float32)
+            x = scratch[:len(x)].copy_(x)
             if frames.dtype == torch.uint8:
                 x.div_(255)
             if resize:
                 x = torch.nn.functional.interpolate(x, size=(th, tw), mode="bilinear", antialias=True, align_corners=False)
-            x = x.clamp_(0, 1).mul_(255).to(torch.uint8)
-        u8 = x.permute(0, 2, 3, 1).contiguous().numpy()
+            x.clamp_(0, 1).mul_(255)
+        # Cast directly into packed RGB. Never expose a view of reusable scratch.
+        rgb = x.permute(0, 2, 3, 1)
+        u8 = torch.empty(rgb.shape, dtype=torch.uint8, device=x.device).copy_(rgb).numpy()
         out.extend(u8[j] for j in range(u8.shape[0]))
     return out
 
